@@ -1,23 +1,18 @@
 #ros lib
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Bool
 from geometry_msgs.msg import Twist
-from sensor_msgs.msg import CompressedImage, LaserScan, Image
-from message_filters import ApproximateTimeSynchronizer, Subscriber
-#common lib
-import os
-import threading
-import math
-from yahboomcar_depth.follow_common import *
-from std_msgs.msg import Int32, Bool,UInt16
+from sensor_msgs.msg import Image
+from std_msgs.msg import String
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from cv_bridge import CvBridge
-RAD2DEG = 180 / math.pi
-print ("import finish")
-cv_edition = cv.__version__
-print("cv_edition: ",cv_edition)
+#common lib
+import os
+from yahboomcar_depth.follow_common import *
 
+RGB_TOPIC = '/ascamera_hp60c/camera_publisher/rgb0/image'
+
+LINEAR_SPEED = 0.20
 DEADBAND_WIDTH_PX = 20
 
 KP = 30
@@ -28,46 +23,32 @@ class LineDetect(Node):
 	def __init__(self,name):
 		super().__init__(name)
 		#create a publisher
-		self.qos_profile = QoSProfile(depth=1)
-		self.qos_profile.reliability = ReliabilityPolicy.BEST_EFFORT
-		self.sub_scan = self.create_subscription(LaserScan,"/scan",self.registerScan,self.qos_profile)
-		#create the publisher
-		self.pub_cmdVel = self.create_publisher(Twist,'/cmd_vel',10)
-		self.pub_Buzzer = self.create_publisher(Bool,"/Buzzer",1)
-		#create the subscriber
-		self.depth_image_sub = Subscriber(self, Image, '/ascamera_hp60c/camera_publisher/depth0/image_raw')
-		self.rgb_image_sub = Subscriber(self, Image, '/ascamera_hp60c/camera_publisher/rgb0/image')
-		self.ts = ApproximateTimeSynchronizer([self.rgb_image_sub, self.depth_image_sub],queue_size=10,slop=0.5)
-		self.ts.registerCallback(self.depth_img_Callback)
-
-		self.sub_JoyState = self.create_subscription(Bool,'/JoyState',  self.JoyStateCallback,1)
-		self.start = self.end = 0
-
-		#跟随
-		self.rgb_bridge = CvBridge()
-		self.depth_bridge = CvBridge()
-
-		self.Joy_active = False
-		self.img = None
+		self.pub_cmdVel = self.create_publisher(Twist,"/cmd_vel",1)
+		self.pub_turnOptions = self.create_publisher(String,"/turn_options", 10)
 		self.circle = ()
 		self.hsv_range = ()
-		self.Roi_init = ()   
-		self.warning = 1
+		self.Roi_init = ()
 		self.end = 0
-		self.Start_state = True
-		self.dyn_update = False
-		self.Buzzer_state = False
-		self.select_flags = False
+		self.new_color_selected = False
+		self.is_dragging = False
+		# Start tracking right away using the HSV range from the ROS params
 		self.Track_state = 'tracking'
 		self.windows_name = 'frame'
 		self.cols, self.rows = 0, 0
 		self.Mouse_XY = (0, 0)
-		self.hsv_text = "/root/yahboomcar_ros2_ws/yahboomcar_ws/src/yahboomcar_depth/yahboomcar_depth/colorHSV.text"
 		self.color = color_follow()
-		self.scale = 1000
-		self.declare_param()
-		self.PID_init()	
 
+		self.declare_param()
+		self.PID_init()
+
+		# Only keep the newest frame so we never act on a stale image
+		self.bridge = CvBridge()
+		qos_profile = QoSProfile(depth=1)
+		qos_profile.reliability = ReliabilityPolicy.BEST_EFFORT
+		self.sub_rgb = self.create_subscription(Image, RGB_TOPIC, self.on_image, qos_profile)
+
+		cv.namedWindow(self.windows_name, cv.WINDOW_AUTOSIZE)
+		cv.setMouseCallback(self.windows_name, self.onMouse, 0)
 
 	def declare_param(self):
 		#HSV
@@ -94,15 +75,10 @@ class LineDetect(Node):
 		#other
 		self.declare_parameter("scale",1000)
 		self.scale = self.get_parameter('scale').get_parameter_value().integer_value
-		self.declare_parameter("LaserAngle",30) 
-		self.LaserAngle = self.get_parameter('LaserAngle').get_parameter_value().integer_value
-		self.declare_parameter("linear",0.20)
+		self.declare_parameter("linear",LINEAR_SPEED)
 		self.linear = self.get_parameter('linear').get_parameter_value().double_value
-		self.declare_parameter("ResponseDist",0.45)
-		self.ResponseDist = self.get_parameter('ResponseDist').get_parameter_value().double_value
 
-		
-		
+
 
 	def PID_init(self):
 		self.PID_controller = simplePID(
@@ -110,181 +86,117 @@ class LineDetect(Node):
             [self.FollowLinePID[0] / 1.0 / (self.scale), 0],
             [self.FollowLinePID[1] / 1.0 / (self.scale), 0],
             [self.FollowLinePID[2] / 1.0 / (self.scale), 0])
-		
+
 	def onMouse(self, event, x, y, flags, param):
 		if event == 1:
 			self.Track_state = 'init'
-			self.select_flags = True
+			self.is_dragging = True
 			self.Mouse_XY = (x,y)
 		if event == 4:
-			self.select_flags = False
+			self.is_dragging = False
 			self.Track_state = 'mouse'
-		if self.select_flags == True:
+		if self.is_dragging == True:
 			self.cols = min(self.Mouse_XY[0], x), min(self.Mouse_XY[1], y)
 			self.rows = max(self.Mouse_XY[0], x), max(self.Mouse_XY[1], y)
 			self.Roi_init = (self.cols[0], self.cols[1], self.rows[0], self.rows[1])
 
+	def select_color_roi(self, rgb_img):
+		cv.line(rgb_img, self.cols, self.rows, (255, 0, 0), 2)
+		cv.rectangle(rgb_img, self.cols, self.rows, (0, 255, 0), 2)
+		if self.Roi_init[0]!=self.Roi_init[2] and self.Roi_init[1]!=self.Roi_init[3]:
+			rgb_img, self.hsv_range = self.color.Roi_hsv(rgb_img, self.Roi_init)
+			self.new_color_selected = True
+		return rgb_img
+
+	def save_color_params(self):
+		P, T = rclpy.parameter.Parameter, rclpy.Parameter.Type.INTEGER
+		low, high = self.hsv_range
+		self.set_parameters([
+			P('Hmin', T, low[0]), P('Smin', T, low[1]), P('Vmin', T, low[2]),
+			P('Hmax', T, high[0]), P('Smax', T, high[1]), P('Vmax', T, high[2]),
+		])
+		self.new_color_selected = False
+
+	def hsv_range_from_params(self):
+		return ((self.Hmin, self.Smin, self.Vmin), (self.Hmax, self.Smax, self.Vmax))
+
 	def execute(self, point_x, color_radius):
-		if self.Joy_active == True:
-			b = Bool()
-			self.Buzzer_state = False
-			b.data = False
-			self.pub_Buzzer.publish(b)
-			if self.Start_state == True:
-				self.PID_init()
-				self.Start_state = False
-			return
-		self.Start_state = True
-		if color_radius == 0: 
+		if color_radius == 0:
 			print("Not Found")
 			self.pub_cmdVel.publish(Twist())
 		else:
 			twist = Twist()
-			b = Bool()
 			[z_Pid, _] = self.PID_controller.update([(point_x - 320)*1.0/16, 0])
-			twist.angular.z = +z_Pid
+			twist.angular.z = z_Pid
 			twist.linear.x = self.linear
-			#print(f"twist.angular.z: {twist.angular.z}")
-			if self.warning > 10:
-				print("Obstacles ahead !!!")
-				self.pub_cmdVel.publish(Twist())
-				self.Buzzer_state = True
-				b.data = True
-				self.pub_Buzzer.publish(b)
-			else:
-				if self.Buzzer_state == True:
-					b.data = False
-					for i in range(3): self.pub_Buzzer.publish(b)
-					self.Buzzer_state = False
-                
-				if abs(point_x-320)<DEADBAND_WIDTH_PX:
-					twist.angular.z=0.0
-				if self.Joy_active == False:
-					self.pub_cmdVel.publish(twist)
-				else:
-					twist.angular.z=0.0
+			if abs(point_x - 320) < DEADBAND_WIDTH_PX:
+				twist.angular.z = 0.0
+			self.pub_cmdVel.publish(twist)
 
 	def process(self, rgb_img, action):
-		
+
 		binary = []
 		rgb_img = cv.resize(rgb_img, (640, 480))
-        
+
 		if action == 32: self.Track_state = 'tracking'
-		elif action == ord('i') or action == 105: self.Track_state = "identify"
-		elif action == ord('r') or action == 114: self.Reset()
-		elif action == ord('q') or action == 113: self.cancel()
-		if self.Track_state == 'init':
-			cv.namedWindow(self.windows_name, cv.WINDOW_AUTOSIZE)
-			cv.setMouseCallback(self.windows_name, self.onMouse, 0)
-			if self.select_flags == True:
-				if self.Roi_init[0]!=self.Roi_init[2] and self.Roi_init[1]!=self.Roi_init[3]:
-					rgb_img, self.hsv_range = self.color.Roi_hsv(rgb_img, self.Roi_init)
-					self.dyn_update = True
-				cv.line(rgb_img, self.cols, self.rows, (255, 0, 0), 2)
-				cv.rectangle(rgb_img, self.cols, self.rows, (0, 255, 0), 2)
+		elif action == ord('r'): self.Reset()
+		elif action == ord('q'): self.cancel()
+		if self.Track_state == 'init' and self.is_dragging == True:
+			rgb_img = self.select_color_roi(rgb_img)
+		if self.Track_state != 'init':
+			# A freshly selected ROI overrides the params; otherwise use the params
+			# (this is what lets the node start tracking without selecting an ROI)
+			if self.new_color_selected:
+				self.save_color_params()
 			else:
-				self.Track_state = 'init'
-		elif self.Track_state == "identify":
-			#print(self.circle[0])
-			if os.path.exists(self.hsv_text): self.hsv_range = read_HSV(self.hsv_text)
-			else: self.Track_state = 'init'
-		if self.Track_state != 'init' and len(self.hsv_range) != 0:
-			rgb_img, binary, self.circle = self.color.line_follow(rgb_img, self.hsv_range)
-			if self.dyn_update == True:
-				write_HSV(self.hsv_text, self.hsv_range)
-				self.Hmin  = rclpy.parameter.Parameter('Hmin',rclpy.Parameter.Type.INTEGER,self.hsv_range[0][0])
-				self.Smin  = rclpy.parameter.Parameter('Smin',rclpy.Parameter.Type.INTEGER,self.hsv_range[0][1])
-				self.Vmin  = rclpy.parameter.Parameter('Vmin',rclpy.Parameter.Type.INTEGER,self.hsv_range[0][2])
-				self.Hmax  = rclpy.parameter.Parameter('Hmax',rclpy.Parameter.Type.INTEGER,self.hsv_range[1][0])
-				self.Smax  = rclpy.parameter.Parameter('Smax',rclpy.Parameter.Type.INTEGER,self.hsv_range[1][1])
-				self.Vmax  = rclpy.parameter.Parameter('Vmax',rclpy.Parameter.Type.INTEGER,self.hsv_range[1][2])
-
-				self.get_logger().info(f"Hmin: {self.Hmin.value}, Smin: {self.Smin.value}, Vmin: {self.Vmin.value}, Hmax: {self.Hmax.value}, Smax: {self.Smax.value}, Vmax: {self.Vmax.value}")
-
-				all_new_parameters = [self.Hmin,self.Smin,self.Vmin,self.Hmax,self.Smax,self.Vmax]
-				self.set_parameters(all_new_parameters)
-				self.dyn_update = False
-				
-		if self.Track_state in ['mouse', 'identify', 'tracking']:
-			values = [p.value if isinstance(p, rclpy.Parameter) else int(p) 
-				for p in [self.Hmin, self.Smin, self.Vmin, self.Hmax, self.Smax, self.Vmax]]
-			self.hsv_range = (
-				(values[0], values[1], values[2]), 
-				(values[3], values[4], values[5])
-			)
-
+				self.hsv_range = self.hsv_range_from_params()
+			rgb_img, binary, self.circle, arc_lines = self.color.line_follow(rgb_img, self.hsv_range)
+			msg = String()
+			msg.data = f"Arc lines: {len(arc_lines)}"
+			self.pub_turnOptions.publish(msg)
 		if self.Track_state == 'tracking':
 			if len(self.circle) != 0:
-				threading.Thread(target=self.execute, args=(self.circle[0], self.circle[2])).start()
-		else:
-			if self.Start_state == True:
-				#self.pub_cmdVel.publish(Twist())
-				self.Start_state = False
+				self.execute(self.circle[0], self.circle[2])
 		return rgb_img, binary
 
-	def depth_img_Callback(self,color_frame,depth_frame):
+
+	def on_image(self, msg):
 		self.get_param()
-		rgb_image = self.rgb_bridge.imgmsg_to_cv2(color_frame,'bgr8')
-		result_image = np.copy(rgb_image)
+		frame = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
 		action = cv.waitKey(10) & 0xFF
-		result_image = cv.resize(result_image, (640, 480))
-		result_image, binary= self.process(result_image,action)
-		end = time.time()
-		fps = 1 / (end - self.start)
-		self.start = end
+		frame, binary = self.process(frame, action)
+		# Save the grayscale output when p is pressed
+		if action == ord('p') and len(binary) != 0:
+			stamp = time.strftime("%Y%m%d_%H%M%S")
+			cv.imwrite(f"/tmp/binary_{stamp}.png", binary)
+			print(f"Saved /tmp/binary_{stamp}.png")
+
+		start = time.time()
+		fps = 1 / (start - self.end)
 		text = "FPS : " + str(int(fps))
-		cv.putText(result_image,text, (30, 30), cv.FONT_HERSHEY_SIMPLEX, 0.6, (100, 200, 200), 1)
-		
-		if len(binary) != 0: cv.imshow('frame', ManyImgs(1, ([result_image, binary])))
-		else:cv.imshow('frame', result_image)
-		if action == ord('q') or action == 113:
-			self.capture.release()
+		self.end = start
+		cv.putText(frame, text, (30, 30), cv.FONT_HERSHEY_SIMPLEX, 0.6, (100, 200, 200), 1)
+		if len(binary) != 0: cv.imshow('frame', ManyImgs(1, ([frame, binary])))
+		else:cv.imshow('frame', frame)
+		if action == ord('q'):
 			cv.destroyAllWindows()
 
-		
-	def JoyStateCallback(self,msg):
-		if not isinstance(msg, Bool): return
-		self.Joy_active = msg.data
-		#self.pub_cmdVel.publish(Twist())
 
-	def registerScan(self, scan_data):
-		
-		self.warning = 1
-		if not isinstance(scan_data, LaserScan): return
-        # 记录激光扫描并发布最近物体的位置（或指向某点）
-		ranges = np.array(scan_data.ranges)
-        # 按距离排序以检查从较近的点到较远的点是否是真实的东西
-        # if we already have a last scan to compare to:
-		for i in range(len(ranges)):
-			angle = (scan_data.angle_min + scan_data.angle_increment * i) * RAD2DEG
-            # if angle > 90: print "i: {},angle: {},dist: {}".format(i, angle, scan_data.ranges[i])
-            # 通过清除不需要的扇区的数据来保留有效的数据
-			if abs(angle) > 180 - self.LaserAngle:
-				if ranges[i] > 0.2:
-					if ranges[i] < self.ResponseDist: self.warning += 1
 
 	def cancel(self):
 		cmd1 = "ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist "
 		cmd2 = '''"{linear: {x: 0.0, y: 0.0, z: 0.0}, angular: {x: 0.0, y: 0.0, z: 0.0}}"'''
 		cmd = cmd1 +cmd2
 		os.system(cmd)
-
-		cmd1 = "ros2 topic pub -1 /Buzzer std_msgs/msg/Bool "
-		cmd2 = '''"{data: 0}"'''
-		cmd = cmd1 +cmd2
-		os.system(cmd)
 		print("Shutting down this node.")
 		cv.destroyAllWindows()
-		self.destroy_node()	
 
 	def Reset(self):
 		self.PID_init()
 		self.Track_state = 'init'
 		self.hsv_range = ()
-		self.Joy_active =False
 		self.Mouse_XY = (0, 0)
 		self.pub_cmdVel.publish(Twist())
-
 		print("Reset succes!!!")
 
 	def get_param(self):
@@ -302,11 +214,9 @@ class LineDetect(Node):
 		self.FollowLinePID = (self.Kp,self.Ki,self.Kd)
 		#
 		self.scale = self.get_parameter('scale').get_parameter_value().integer_value
-		self.LaserAngle = self.get_parameter('LaserAngle').get_parameter_value().integer_value
 		self.linear = self.get_parameter('linear').get_parameter_value().double_value
-		self.ResponseDist = self.get_parameter('ResponseDist').get_parameter_value().double_value
 
-		
+
 def main():
 	rclpy.init()
 	linedetect = LineDetect("follow_line")
@@ -317,8 +227,4 @@ def main():
 		pass
 	finally:
 		linedetect.cancel()
-
-	
-	
-	
-
+		linedetect.destroy_node()
