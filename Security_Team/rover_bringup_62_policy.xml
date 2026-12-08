@@ -1,0 +1,129 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<policy version="0.2.0">
+  <enclaves>
+    <enclave path="/poc/joystick">
+      <profiles>
+        <profile ns="/" node="joy_node">
+          <topics publish="ALLOW">
+            <topic>/joy</topic>
+            <topic>/parameter_events</topic>
+            <topic>/rosout</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/joy/set_feedback</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/joy_node/describe_parameters</service>
+            <service>/joy_node/get_parameter_types</service>
+            <service>/joy_node/get_parameters</service>
+            <service>/joy_node/list_parameters</service>
+            <service>/joy_node/set_parameters</service>
+            <service>/joy_node/set_parameters_atomically</service>
+          </services>
+        </profile>
+      </profiles>
+    </enclave>
+    <enclave path="/poc/joy_controller">
+      <profiles>
+        <profile ns="/" node="joy_ctrl">
+          <topics publish="ALLOW">
+            <topic>/Buzzer</topic>
+            <topic>/JoyState</topic>
+            <topic>/RGBLight</topic>
+            <topic>/Servo</topic>
+            <topic>/cmd_vel</topic>
+            <topic>/move_base/cancel</topic>
+            <topic>/parameter_events</topic>
+            <topic>/rosout</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/joy</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/joy_ctrl/describe_parameters</service>
+            <service>/joy_ctrl/get_parameter_types</service>
+            <service>/joy_ctrl/get_parameters</service>
+            <service>/joy_ctrl/list_parameters</service>
+            <service>/joy_ctrl/set_parameters</service>
+            <service>/joy_ctrl/set_parameters_atomically</service>
+          </services>
+        </profile>
+      </profiles>
+    </enclave>
+    <enclave path="/poc/wheel_driver">
+      <profiles>
+        <profile ns="/" node="driver_node">
+          <topics publish="ALLOW">
+            <topic>/edition</topic>
+            <topic>/imu/data_raw</topic>
+            <topic>/imu/mag</topic>
+            <topic>/joint_states</topic>
+            <topic>/vel_raw</topic>
+            <topic>/voltage</topic>
+            <topic>/parameter_events</topic>
+            <topic>/rosout</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/Buzzer</topic>
+            <topic>/Servo</topic>
+            <topic>/cmd_vel</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/driver_node/describe_parameters</service>
+            <service>/driver_node/get_parameter_types</service>
+            <service>/driver_node/get_parameters</service>
+            <service>/driver_node/list_parameters</service>
+            <service>/driver_node/set_parameters</service>
+            <service>/driver_node/set_parameters_atomically</service>
+          </services>
+        </profile>
+      </profiles>
+    </enclave>
+    <enclave path="/poc/driver">
+      <profiles>
+        <profile ns="/" node="ros2cli">
+          <topics publish="ALLOW">
+            <topic>/parameter_events</topic>
+            <topic>/rosout</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/joy</topic>
+            <topic>/cmd_vel</topic>
+            <topic>/voltage</topic>
+            <topic>/odom_raw</topic>
+          </topics>
+          <services request="ALLOW">
+            <service>/joy_node/get_parameters</service>
+            <service>/joy_ctrl/get_parameters</service>
+            <service>/driver_node/get_parameters</service>
+          </services>
+        </profile>
+      </profiles>
+    </enclave>
+    <enclave path="/poc/base">
+      <profiles>
+        <profile ns="/" node="base_node">
+          <topics publish="ALLOW">
+            <topic>/odom_raw</topic>
+            <topic>/parameter_events</topic>
+            <topic>/rosout</topic>
+            <topic>/tf</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/parameter_events</topic>
+            <topic>/vel_raw</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/base_node/describe_parameters</service>
+            <service>/base_node/get_parameter_types</service>
+            <service>/base_node/get_parameters</service>
+            <service>/base_node/list_parameters</service>
+            <service>/base_node/set_parameters</service>
+            <service>/base_node/set_parameters_atomically</service>
+          </services>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>
